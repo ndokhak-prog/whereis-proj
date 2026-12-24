@@ -1,3 +1,5 @@
+import 'package:path/path.dart' as p;
+
 class InventoryItem {
   final int? id;
   final String itemName;
@@ -60,6 +62,24 @@ class InventoryItem {
         createdAt: (m['created_at'] as int?) ?? 0,
         updatedAt: (m['updated_at'] as int?) ?? 0,
       );
+
+  /// DB id·등록일자·수정일자를 제외한 물품 데이터가 모두 같은지 비교한다.
+  ///
+  /// 사진은 기기마다 전체 경로가 달라질 수 있으므로 파일명만 비교한다.
+  bool sameDataAs(InventoryItem other) {
+    String photoName(String? path) =>
+        path == null || path.isEmpty ? '' : p.basename(path);
+    return itemName == other.itemName &&
+        category == other.category &&
+        floor == other.floor &&
+        placeLarge == other.placeLarge &&
+        placeMedium == other.placeMedium &&
+        placeSmall == other.placeSmall &&
+        quantity == other.quantity &&
+        expiryDate == other.expiryDate &&
+        note == other.note &&
+        photoName(photoPath) == photoName(other.photoPath);
+  }
 
   String get locationText {
     final parts = [floor, placeLarge, placeMedium, placeSmall]

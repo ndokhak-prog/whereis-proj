@@ -10,6 +10,7 @@ import 'package:whereis/db/database_helper.dart';
 import 'package:whereis/main.dart';
 import 'package:whereis/models/inventory_item.dart';
 import 'package:whereis/services/excel_service.dart';
+import 'package:whereis/services/import_mode.dart';
 import 'package:whereis/services/photo_backup_service.dart';
 import 'package:whereis/services/photo_service.dart';
 
@@ -423,8 +424,15 @@ void main() {
     expect(find.text('사진 파일 가져오기 (복원)'), findsOneWidget);
     await _golden(tester, '12_import_sheet');
 
-    // 교체 모드: 주의 대화상자에서 취소하면 기존 정보가 유지된다
+    // 가져오기 방식 선택 → 대체 → 주의 대화상자에서 취소하면 기존 정보가 유지된다
     await tester.tap(find.text('엑셀 파일 가져오기'));
+    await tester.pumpAndSettle();
+    expect(find.text('가져오기 방식 선택'), findsOneWidget);
+    expect(find.text('추가'), findsOneWidget);
+    expect(find.text('대체'), findsOneWidget);
+    await _golden(tester, '18_import_mode_dialog');
+
+    await tester.tap(_btn('대체'));
     await tester.pumpAndSettle();
     expect(find.text('가져오기 확인'), findsOneWidget);
     expect(find.textContaining('모두 삭제되고'), findsOneWidget);
@@ -433,9 +441,18 @@ void main() {
     expect(find.text('가져오기 확인'), findsNothing);
     expect(await DatabaseHelper.instance.countItems(), 3);
 
-    await tester.tapAt(const Offset(206, 150));
+    // 사진 가져오기도 대체/추가를 선택하며, 취소하면 파일 선택 창을 열지 않는다
+    await tester.tap(find.byTooltip('일괄등록'));
     await tester.pumpAndSettle();
-    expect(find.text('엑셀 파일 가져오기'), findsNothing);
+    await tester.tap(find.text('사진 파일 가져오기 (복원)'));
+    await tester.pumpAndSettle();
+    expect(find.text('가져오기 방식 선택'), findsOneWidget);
+    expect(find.text('사진 파일 가져오기 방식을 선택하세요.'), findsOneWidget);
+    await tester.tap(find.widgetWithText(TextButton, '취소'));
+    await tester.pumpAndSettle();
+    expect(find.text('가져오기 방식 선택'), findsNothing);
+    expect(find.text('사진 파일 가져오기 (복원)'), findsNothing);
+    expect(find.byTooltip('일괄등록'), findsOneWidget);
   });
 
   testWidgets('07 설정 및 목록관리', (tester) async {
@@ -657,7 +674,7 @@ void main() {
     expect(await PhotoService.allPhotos(), isEmpty);
 
     final restored = await PhotoBackupService.restorePhotoZip(zip);
-    expect(restored, 2);
+    expect(restored.restored, 2);
     expect(File(p.join(photos.path, 'photo_a.jpg')).readAsBytesSync(),
         [1, 2, 3]);
     expect(File(p.join(photos.path, 'photo_b.jpg')).readAsBytesSync(),
@@ -742,5 +759,141 @@ void main() {
     await tester.tap(field);
     await tester.pumpAndSettle();
     expect(editable.focusNode.hasFocus, isTrue);
+  });
+
+  test('17 엑셀 추가(병합): 동일 항목 제외, 다른 항목은 최신 등록일자 우선', () async {
+    final db = DatabaseHelper.instance;
+    final base = DateTime(2026, 1, 10, 9).millisecondsSinceEpoch;
+    final newer = DateTime(2026, 3, 10, 9).millisecondsSinceEpoch;
+    final older = DateTime(2025, 6, 1, 9).millisecondsSinceEpoch;
+    await db.replaceAllItems([
+      InventoryItem(
+          itemName: '동일품목',
+          floor: '1층',
+          placeLarge: '주방',
+          quantity: 2,
+          createdAt: base,
+          updatedAt: base),
+      InventoryItem(
+          itemName: '최신교체',
+          floor: '1층',
+          placeLarge: '주방',
+          quantity: 1,
+          createdAt: base,
+          updatedAt: base),
+      InventoryItem(
+          itemName: '기존유지',
+          floor: '1층',
+          placeLarge: '주방',
+          quantity: 5,
+          createdAt: newer,
+          updatedAt: newer),
+    ]);
+
+    final bytes = _buildXlsx([
+      kExcelHeaders,
+      ['동일품목', '', '2', '', '', '1층', '주방', '', '', '', '', formatTimestamp(base)],
+      ['최신교체', '기타', '4', '', '', '2층', '창고', '', '', '', '', formatTimestamp(newer)],
+      ['기존유지', '', '9', '', '', '2층', '창고', '', '', '', '', formatTimestamp(older)],
+      ['신규품목', '', '1', '', '', '1층', '현관', '', '', '', '', formatTimestamp(newer)],
+    ]);
+
+    final result =
+        await ExcelService.importFromBytes(bytes, mode: ImportMode.merge);
+
+    expect(result.added, 1);
+    expect(result.updated, 1);
+    expect(result.skipped, 2);
+    expect(result.inserted, 2);
+    expect(await db.countItems(), 4);
+
+    final byName = {for (final i in await db.searchItems()) i.itemName: i};
+    expect(byName['최신교체']!.quantity, 4);
+    expect(byName['최신교체']!.placeLarge, '창고');
+    expect(byName['최신교체']!.createdAt, newer);
+    expect(byName['기존유지']!.quantity, 5);
+    expect(byName['기존유지']!.placeLarge, '주방');
+    expect(byName['신규품목']!.placeLarge, '현관');
+    expect(byName['동일품목']!.quantity, 2);
+  });
+
+  test('18 엑셀 내보내기: 등록일자 열 포함, 없는 기존 건은 현재 일자로 채움', () async {
+    final db = DatabaseHelper.instance;
+    final registered = DateTime(2020, 5, 1, 10, 30).millisecondsSinceEpoch;
+    await db.replaceAllItems([
+      InventoryItem(
+          itemName: '등록일있음',
+          floor: '1층',
+          placeLarge: '주방',
+          createdAt: registered,
+          updatedAt: registered),
+      InventoryItem(
+          itemName: '등록일없음',
+          floor: '1층',
+          placeLarge: '주방',
+          createdAt: 0,
+          updatedAt: 0),
+    ]);
+
+    final rows = await ExcelService.buildExportRows();
+    expect(rows.first, kExcelHeaders);
+    expect(rows.first.last, '등록일자');
+    expect(rows.length, 3);
+    final withDate = rows.firstWhere((r) => r.first == '등록일있음');
+    final withoutDate = rows.firstWhere((r) => r.first == '등록일없음');
+    expect(withDate.last, formatTimestamp(registered));
+
+    final filled = parseTimestamp(withoutDate.last as String);
+    expect(filled, isNotNull);
+    expect(
+        filled!, greaterThanOrEqualTo(DateTime.now().millisecondsSinceEpoch - 60000));
+  });
+
+  test('19 사진 추가(병합): 내용·수정일 비교로 병합', () async {
+    final photos = Directory(p.join(_docsDir.path, 'photos'))
+      ..createSync(recursive: true);
+    final now = DateTime.now();
+    final same = File(p.join(photos.path, 'photo_same.jpg'))
+      ..writeAsBytesSync([1, 2, 3]);
+    await same.setLastModified(now.subtract(const Duration(days: 2)));
+    final localNewer = File(p.join(photos.path, 'photo_local.jpg'))
+      ..writeAsBytesSync([7, 7, 7]);
+    await localNewer.setLastModified(now.subtract(const Duration(days: 1)));
+    final backupNewer = File(p.join(photos.path, 'photo_backup.jpg'))
+      ..writeAsBytesSync([4, 5, 6]);
+    await backupNewer.setLastModified(now.subtract(const Duration(days: 2)));
+
+    final zip = PhotoBackupService.buildZip(
+      {
+        'photo_same.jpg': [1, 2, 3], // 내용 동일 → 제외
+        'photo_local.jpg': [8, 8, 8], // 기존이 더 최신 → 제외
+        'photo_backup.jpg': [9, 9, 9], // 백업이 더 최신 → 교체
+        'photo_new.jpg': [5, 5, 5], // 신규 → 추가
+      },
+      modifiedMillis: {
+        'photo_same.jpg':
+            now.subtract(const Duration(days: 3)).millisecondsSinceEpoch,
+        'photo_local.jpg':
+            now.subtract(const Duration(days: 3)).millisecondsSinceEpoch,
+        'photo_backup.jpg': now.millisecondsSinceEpoch,
+        'photo_new.jpg': now.millisecondsSinceEpoch,
+      },
+    );
+
+    final result =
+        await PhotoBackupService.restorePhotoZip(zip, mode: ImportMode.merge);
+
+    expect(result.added, 1);
+    expect(result.updated, 1);
+    expect(result.skipped, 2);
+    expect(result.restored, 2);
+    expect(File(p.join(photos.path, 'photo_same.jpg')).readAsBytesSync(),
+        [1, 2, 3]);
+    expect(File(p.join(photos.path, 'photo_local.jpg')).readAsBytesSync(),
+        [7, 7, 7]);
+    expect(File(p.join(photos.path, 'photo_backup.jpg')).readAsBytesSync(),
+        [9, 9, 9]);
+    expect(File(p.join(photos.path, 'photo_new.jpg')).readAsBytesSync(),
+        [5, 5, 5]);
   });
 }

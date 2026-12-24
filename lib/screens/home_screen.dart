@@ -6,6 +6,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../db/database_helper.dart';
 import '../models/inventory_item.dart';
 import '../services/excel_service.dart';
+import '../services/import_mode.dart';
 import '../services/photo_backup_service.dart';
 import '../services/photo_service.dart';
 import '../utils/error_utils.dart';
@@ -257,24 +258,76 @@ class _HomeScreenState extends State<HomeScreen> {
         onChooseFolder: () => _exportPhotos(chooseFolder: true),
       );
 
+  /// 엑셀/사진 가져오기 방식을 고른다. 취소하면 null.
+  Future<ImportMode?> _chooseImportMode(String target) async {
+    return showDialog<ImportMode>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('가져오기 방식 선택'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('$target 가져오기 방식을 선택하세요.'),
+            const SizedBox(height: 12),
+            const Text('• 대체: 기존 데이터를 삭제하고 파일 내용으로 전체 교체'),
+            const SizedBox(height: 4),
+            const Text(
+              '• 추가: 모든 데이터가 같은 항목은 제외하고, 한 항목이라도 다르면 '
+              '등록일자(사진은 수정일)가 최신인 데이터로 병합',
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('취소'),
+          ),
+          FilledButton.tonal(
+            onPressed: () => Navigator.of(ctx).pop(ImportMode.merge),
+            child: const Text('추가'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(ImportMode.replace),
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(ctx).colorScheme.error,
+            ),
+            child: const Text('대체'),
+          ),
+        ],
+      ),
+    );
+  }
+
   /// 사진 백업 파일(.zip)을 가져와 복원한다.
   Future<void> _importPhotos() async {
+    final mode = await _chooseImportMode('사진 파일');
+    if (mode == null || !mounted) return;
+    if (mode == ImportMode.replace &&
+        !await _confirmReplaceImport(photos: true)) {
+      return;
+    }
+    if (!mounted) return;
     try {
-      final result = await PhotoBackupService.importPhotos();
+      final result = await PhotoBackupService.importPhotos(mode: mode);
       if (!mounted) return;
-      if (result.restored == 0) {
+      if (result.restored == 0 && result.skipped == 0) {
         ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(content: Text('사진 가져오기가 취소되었습니다')));
         return;
       }
       final source =
           result.sourceName == null ? '' : '\n\n파일명: ${result.sourceName}';
+      final summary = mode == ImportMode.merge
+          ? '신규 ${result.added}장, 최신 사진으로 교체 ${result.updated}장, '
+              '제외 ${result.skipped}장'
+          : '${result.restored}장의 사진을 복원했습니다.';
       await showDialog<void>(
         context: context,
         builder: (ctx) => AlertDialog(
           title: const Text('사진 복원 결과'),
           content: Text(
-            '${result.restored}장의 사진을 복원했습니다.$source\n\n'
+            '$summary$source\n\n'
             '이제 엑셀 파일을 가져오면 복원한 사진이 자동으로 연결됩니다.',
           ),
           actions: [
@@ -325,29 +378,42 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  /// 교체 모드 가져오기 전 확인 대화상자 (주의 문구 + 취소)
-  Future<bool> _confirmReplaceImport() async {
+  /// 대체 모드 가져오기 전 확인 대화상자 (주의 문구 + 취소)
+  Future<bool> _confirmReplaceImport({bool photos = false}) async {
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('가져오기 확인'),
-        content: const Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              '가져오기를 실행하면 기존에 등록된 물품 정보가 모두 삭제되고 '
-              '엑셀 파일의 내용으로 교체됩니다.',
-            ),
-            SizedBox(height: 8),
-            Text('물품에 첨부된 사진도 함께 삭제되며 되돌릴 수 없습니다.'),
-            SizedBox(height: 8),
-            Text(
-              '기존 정보가 필요하면 먼저 엑셀 내보내기로 백업하세요.',
-              style: TextStyle(fontWeight: FontWeight.w600),
-            ),
-          ],
-        ),
+        content: photos
+            ? const Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('기존 사진 파일을 백업 파일의 사진으로 모두 덮어씁니다.'),
+                  SizedBox(height: 8),
+                  Text(
+                    '되돌릴 수 없으므로 필요한 사진은 미리 백업하세요.',
+                    style: TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                ],
+              )
+            : const Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '가져오기를 실행하면 기존에 등록된 물품 정보가 모두 삭제되고 '
+                    '엑셀 파일의 내용으로 교체됩니다.',
+                  ),
+                  SizedBox(height: 8),
+                  Text('물품에 첨부된 사진도 함께 삭제되며 되돌릴 수 없습니다.'),
+                  SizedBox(height: 8),
+                  Text(
+                    '기존 정보가 필요하면 먼저 엑셀 내보내기로 백업하세요.',
+                    style: TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                ],
+              ),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(ctx).pop(false),
@@ -367,16 +433,27 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _importExcel() async {
-    final confirmed = await _confirmReplaceImport();
-    if (!confirmed || !mounted) return;
+    final mode = await _chooseImportMode('엑셀 파일');
+    if (mode == null || !mounted) return;
+    if (mode == ImportMode.replace && !await _confirmReplaceImport()) return;
+    if (!mounted) return;
     try {
-      final result = await ExcelService.importFromPicker();
-      if (!mounted || (result.inserted == 0 && result.errors.isEmpty)) {
+      final result = await ExcelService.importFromPicker(mode: mode);
+      if (!mounted ||
+          (result.inserted == 0 &&
+              result.skipped == 0 &&
+              result.errors.isEmpty)) {
         return;
       }
       await _loadMasters();
       await _search();
       if (!mounted) return;
+      final summary = mode == ImportMode.merge
+          ? '신규 ${result.added}건, 최신 데이터로 교체 ${result.updated}건, '
+              '제외 ${result.skipped}건'
+          : (result.replaced > 0
+              ? '기존 ${result.replaced}건을 삭제하고 ${result.inserted}건을 등록했습니다'
+              : '${result.inserted}건이 등록되었습니다');
       await showDialog<void>(
         context: context,
         builder: (ctx) => AlertDialog(
@@ -394,9 +471,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       style: Theme.of(ctx).textTheme.bodySmall),
                   const SizedBox(height: 8),
                 ],
-                Text(result.replaced > 0
-                    ? '기존 ${result.replaced}건을 삭제하고 ${result.inserted}건을 등록했습니다'
-                    : '${result.inserted}건이 등록되었습니다'),
+                Text(summary),
                 if (result.photoMissing > 0)
                   Text(
                     '사진 파일을 찾을 수 없어 ${result.photoMissing}건은 사진 없이 등록했습니다',

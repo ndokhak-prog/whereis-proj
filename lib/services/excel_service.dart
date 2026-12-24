@@ -9,6 +9,7 @@ import '../db/database_helper.dart';
 import '../models/inventory_item.dart';
 import '../utils/format.dart';
 import 'file_io.dart';
+import 'import_mode.dart';
 import 'photo_service.dart';
 
 export 'file_io.dart' show SavedFile;
@@ -29,6 +30,7 @@ const kExcelHeaders = [
   '장소3',
   '사진경로',
   '사진파일명',
+  '등록일자',
 ];
 
 /// 엑셀 파일 자체의 문제(형식 오류 등)를 사용자에게 알리기 위한 예외
@@ -40,8 +42,11 @@ class ExcelImportException implements Exception {
 }
 
 class ImportResult {
-  final int inserted;
-  final int replaced; // 교체로 삭제된 기존 물품 수
+  final int inserted; // 대체: 전체 등록 수 / 추가: 신규 등록 + 교체 수
+  final int replaced; // 대체: 삭제된 기존 물품 수
+  final int added; // 추가: 새로 등록된 수
+  final int updated; // 추가: 최신 데이터로 교체된 수
+  final int skipped; // 추가: 동일하거나 기존이 더 최신이라 제외된 수
   final List<String> errors;
   final String? sourceName; // 가져온 파일명
   final String? sourcePath; // 가져온 파일 경로
@@ -49,11 +54,30 @@ class ImportResult {
   const ImportResult({
     required this.inserted,
     this.replaced = 0,
+    this.added = 0,
+    this.updated = 0,
+    this.skipped = 0,
     required this.errors,
     this.sourceName,
     this.sourcePath,
     this.photoMissing = 0,
   });
+}
+
+/// 등록일자(밀리초)를 엑셀에 적기 쉬운 형식으로 바꾼다.
+String formatTimestamp(int millis) => millis <= 0
+    ? ''
+    : DateFormat('yyyy-MM-dd HH:mm:ss')
+        .format(DateTime.fromMillisecondsSinceEpoch(millis));
+
+/// 엑셀의 등록일자 문자열을 밀리초로 바꾼다. 없거나 해석할 수 없으면 null.
+int? parseTimestamp(String text) {
+  final s = text.trim();
+  if (s.isEmpty) return null;
+  final asMillis = int.tryParse(s);
+  if (asMillis != null) return asMillis;
+  final dt = DateTime.tryParse(s.replaceFirst(' ', 'T'));
+  return dt?.millisecondsSinceEpoch;
 }
 
 class ExcelService {
@@ -90,19 +114,21 @@ class ExcelService {
   static Future<SavedFile?> exportTemplate({bool chooseFolder = false}) async {
     final rows = [
       kExcelHeaders,
-      ['생수', '기타', '2', '2027-12-31', '리필용', '1층', '주방', '팬트리', '바닥', '', ''],
-      ['청소기 필터', '인테리어', '1', '', '6개월마다 교체', '발코니', '', '', '수납장', '', ''],
+      ['생수', '기타', '2', '2027-12-31', '리필용', '1층', '주방', '팬트리', '바닥', '', '', ''],
+      ['청소기 필터', '인테리어', '1', '', '6개월마다 교체', '발코니', '', '', '수납장', '', '', ''],
     ];
     return _saveWorkbook(rows, 'ndokhak_udiso_template.xlsx',
         chooseFolder: chooseFolder);
   }
 
-  static Future<SavedFile?> exportAll({bool chooseFolder = false}) async {
+  /// 내보낼 엑셀 행(헤더 + 물품 행)을 만든다.
+  static Future<List<List<dynamic>>> buildExportRows() async {
     final items = await DatabaseHelper.instance.allItems();
-    final rows = [
-      kExcelHeaders,
-      ...items.map(_toRow),
-    ];
+    return [kExcelHeaders, ...items.map(_toRow)];
+  }
+
+  static Future<SavedFile?> exportAll({bool chooseFolder = false}) async {
+    final rows = await buildExportRows();
     final stamp = DateFormat('yyyyMMdd_HHmmss').format(DateTime.now());
     return _saveWorkbook(rows, 'ndokhak_udiso_$stamp.xlsx',
         chooseFolder: chooseFolder);
@@ -120,14 +146,20 @@ class ExcelService {
         i.placeSmall,
         i.photoPath ?? '',
         i.photoPath == null ? '' : p.basename(i.photoPath!),
+        // 등록일자가 없는 기존 건은 내보내는 시점의 날짜로 채운다
+        formatTimestamp(i.createdAt > 0
+            ? i.createdAt
+            : DateTime.now().millisecondsSinceEpoch),
       ];
 
-  /// 엑셀 파일을 골라 가져온다 (교체 모드).
+  /// 엑셀 파일을 골라 가져온다 ([mode] 기본값은 전체 교체).
   ///
   /// 안드로이드에서는 '다운로드' 폴더에서 시작하는 파일 선택 창을 띄우고,
   /// 그 외 환경에서는 file_picker를 사용한다.
   /// 사용자가 취소하면 빈 결과(inserted 0, errors 없음)를 돌려준다.
-  static Future<ImportResult> importFromPicker() async {
+  static Future<ImportResult> importFromPicker({
+    ImportMode mode = ImportMode.replace,
+  }) async {
     final picked = await FileIo.pickFile(
       mimeTypes: const [kXlsxMime, 'application/vnd.ms-excel'],
       extensions: const ['xlsx'],
@@ -136,15 +168,25 @@ class ExcelService {
     if (picked == null) {
       return const ImportResult(inserted: 0, errors: []); // 사용자가 취소
     }
-    return importFromBytes(picked.bytes,
-        sourceName: picked.name, sourcePath: picked.location);
+    return importFromBytes(
+      picked.bytes,
+      mode: mode,
+      sourceName: picked.name,
+      sourcePath: picked.location,
+    );
   }
 
-  /// 엑셀 내용(바이트)으로 기존 물품을 모두 교체한다.
+  /// 엑셀 내용(바이트)으로 물품을 가져온다.
+  ///
+  /// [mode]가 [ImportMode.replace]면 기존 물품과 첨부 사진을 모두 삭제하고
+  /// 엑셀 내용으로 등록한다. [ImportMode.merge]면 품목명을 기준으로 기존
+  /// 데이터와 비교해, 모든 데이터가 동일하면 제외하고 하나라도 다르면
+  /// 등록일자가 최신인 데이터를 남긴다.
   /// 품목과 장소1이 비어 있는 행은 제외하며, 유효한 행이 없으면 기존 정보를
   /// 유지한다 (전면 삭제 방지).
   static Future<ImportResult> importFromBytes(
     List<int> bytes, {
+    ImportMode mode = ImportMode.replace,
     String? sourceName,
     String? sourcePath,
   }) async {
@@ -211,6 +253,8 @@ class ExcelService {
         if (photoPath == null && (photoRaw.isNotEmpty || photoName.isNotEmpty)) {
           photoMissing++;
         }
+        // 등록일자 열(11)이 있으면 그 값을, 없으면 가져오는 시점을 등록일자로 쓴다
+        final importedAt = parseTimestamp(cell(11)) ?? now;
         items.add(InventoryItem(
           itemName: name,
           category: cell(1),
@@ -222,7 +266,7 @@ class ExcelService {
           placeMedium: cell(7),
           placeSmall: cell(8),
           photoPath: photoPath,
-          createdAt: now,
+          createdAt: importedAt,
           updatedAt: now,
         ));
       }
@@ -239,28 +283,133 @@ class ExcelService {
     }
 
     // 교체 모드: 기존 물품과 첨부된 사진을 삭제하고 엑셀 내용으로 등록한다
-    final before = await db.allItems();
-    final replaced = await db.replaceAllItems(items);
-    // 새로 등록한 물품이 그대로 쓰는 사진은 지우지 않는다
-    final keepPhotos =
-        items.map((e) => e.photoPath).whereType<String>().toSet();
-    for (final old in before) {
-      final path = old.photoPath;
-      if (path != null && !keepPhotos.contains(path)) {
-        await PhotoService.deleteFile(path);
+    if (mode == ImportMode.replace) {
+      final before = await db.allItems();
+      final replaced = await db.replaceAllItems(items);
+      // 새로 등록한 물품이 그대로 쓰는 사진은 지우지 않는다
+      final keepPhotos =
+          items.map((e) => e.photoPath).whereType<String>().toSet();
+      for (final old in before) {
+        final path = old.photoPath;
+        if (path != null && !keepPhotos.contains(path)) {
+          await PhotoService.deleteFile(path);
+        }
+      }
+      for (final item in items) {
+        await _ensureMasters(item);
+      }
+      return ImportResult(
+        inserted: items.length,
+        replaced: replaced,
+        errors: errors,
+        sourceName: sourceName,
+        sourcePath: sourcePath,
+        photoMissing: photoMissing,
+      );
+    }
+
+    // 추가(병합) 모드
+    return _importMerged(
+      items,
+      errors: errors,
+      sourceName: sourceName,
+      sourcePath: sourcePath,
+      photoMissing: photoMissing,
+    );
+  }
+
+  static Future<void> _ensureMasters(InventoryItem item) async {
+    final db = DatabaseHelper.instance;
+    await db.ensureMaster('item', item.itemName);
+    await db.ensureMaster('category', item.category);
+    await db.ensureMaster('floor', item.floor);
+    await db.ensureMaster('place_large', item.placeLarge);
+    await db.ensureMaster('place_medium', item.placeMedium);
+    await db.ensureMaster('place_small', item.placeSmall);
+  }
+
+  /// 품목명을 기준으로 기존 물품과 병합한다.
+  ///
+  /// 모든 데이터가 동일하면 등록하지 않고, 한 항목이라도 다르면 등록일자가
+  /// 최신인 데이터로 교체한다(기존이 더 최신이면 기존을 유지).
+  static Future<ImportResult> _importMerged(
+    List<InventoryItem> rows, {
+    required List<String> errors,
+    String? sourceName,
+    String? sourcePath,
+    required int photoMissing,
+  }) async {
+    final db = DatabaseHelper.instance;
+    final existingByName = <String, InventoryItem>{};
+    for (final item in await db.allItems()) {
+      existingByName.putIfAbsent(item.itemName, () => item);
+    }
+
+    // 엑셀 안에 같은 품목명이 여러 행이면 등록일자가 최신인 행 하나만 쓴다
+    final incomingByName = <String, InventoryItem>{};
+    for (final item in rows) {
+      final prev = incomingByName[item.itemName];
+      if (prev == null ||
+          item.createdAt > prev.createdAt ||
+          (item.createdAt == prev.createdAt &&
+              item.updatedAt >= prev.updatedAt)) {
+        incomingByName[item.itemName] = item;
       }
     }
-    for (final item in items) {
-      await db.ensureMaster('item', item.itemName);
-      await db.ensureMaster('category', item.category);
-      await db.ensureMaster('floor', item.floor);
-      await db.ensureMaster('place_large', item.placeLarge);
-      await db.ensureMaster('place_medium', item.placeMedium);
-      await db.ensureMaster('place_small', item.placeSmall);
+
+    var added = 0;
+    var updated = 0;
+    var skipped = 0;
+    final applied = <InventoryItem>[];
+
+    for (final entry in incomingByName.entries) {
+      final incoming = entry.value;
+      final existing = existingByName[entry.key];
+      if (existing == null) {
+        await db.insertItem(incoming);
+        added++;
+        applied.add(incoming);
+        continue;
+      }
+      if (existing.sameDataAs(incoming)) {
+        skipped++;
+        continue;
+      }
+      // 등록일자가 같으면 수정일이 최신인 쪽을 남긴다
+      final existingIsNewer = incoming.createdAt < existing.createdAt ||
+          (incoming.createdAt == existing.createdAt &&
+              existing.updatedAt > incoming.updatedAt);
+      if (!existingIsNewer) {
+        await db.updateItem(InventoryItem(
+          id: existing.id,
+          itemName: incoming.itemName,
+          category: incoming.category,
+          floor: incoming.floor,
+          placeLarge: incoming.placeLarge,
+          placeMedium: incoming.placeMedium,
+          placeSmall: incoming.placeSmall,
+          quantity: incoming.quantity,
+          expiryDate: incoming.expiryDate,
+          note: incoming.note,
+          photoPath: incoming.photoPath,
+          createdAt: incoming.createdAt,
+          updatedAt: DateTime.now().millisecondsSinceEpoch,
+        ));
+        updated++;
+        applied.add(incoming);
+      } else {
+        skipped++;
+      }
+    }
+
+    for (final item in applied) {
+      await _ensureMasters(item);
     }
     return ImportResult(
-      inserted: items.length,
-      replaced: replaced,
+      inserted: added + updated,
+      added: added,
+      updated: updated,
+      skipped: skipped,
       errors: errors,
       sourceName: sourceName,
       sourcePath: sourcePath,
