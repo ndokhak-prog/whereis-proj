@@ -896,4 +896,91 @@ void main() {
     expect(File(p.join(photos.path, 'photo_new.jpg')).readAsBytesSync(),
         [5, 5, 5]);
   });
+
+  test('20 이전 버전 엑셀(등록일자 열 없음) 가져오기 - 대체 모드', () async {
+    final db = DatabaseHelper.instance;
+    await _seedItems(); // 기존 3건
+
+    // 이전 버전(11열: 사진경로·사진파일명까지, 등록일자 열 없음)
+    final old11 = _buildXlsx([
+      ['품목', '분류', '수량', '유효기한', '비고', '층', '장소1', '장소2', '장소3', '사진경로', '사진파일명'],
+      ['생수', '기타', '2', '2027-12-31', '리필용', '1층', '주방', '팬트리', '바닥', '', ''],
+    ]);
+
+    final r1 = await ExcelService.importFromBytes(old11, mode: ImportMode.replace);
+    expect(r1.errors, isEmpty);
+    expect(r1.inserted, 1);
+    expect(r1.replaced, 3);
+    final first = (await db.searchItems()).single;
+    expect(first.itemName, '생수');
+    expect(first.createdAt,
+        greaterThanOrEqualTo(DateTime.now().millisecondsSinceEpoch - 60000));
+
+    // 더 오래된 버전(9열: 사진 열도 없음)
+    final old9 = _buildXlsx([
+      ['품목', '분류', '수량', '유효기한', '비고', '층', '장소1', '장소2', '장소3'],
+      ['휴지', '생활', '3', '', '', '2층', '거실', '서랍', ''],
+    ]);
+
+    final r2 = await ExcelService.importFromBytes(old9, mode: ImportMode.replace);
+    expect(r2.errors, isEmpty);
+    expect(r2.inserted, 1);
+    final second = (await db.searchItems()).single;
+    expect(second.itemName, '휴지');
+    expect(second.placeLarge, '거실');
+    expect(second.photoPath, isNull);
+  });
+
+  test('21 이전 버전 엑셀(등록일자 열 없음) 가져오기 - 추가(병합) 모드', () async {
+    final db = DatabaseHelper.instance;
+    final past = DateTime(2024, 1, 1).millisecondsSinceEpoch;
+    await db.replaceAllItems([
+      InventoryItem(
+          itemName: '동일품목',
+          floor: '1층',
+          placeLarge: '주방',
+          quantity: 2,
+          createdAt: past,
+          updatedAt: past),
+      InventoryItem(
+          itemName: '변경품목',
+          floor: '1층',
+          placeLarge: '주방',
+          quantity: 1,
+          createdAt: past,
+          updatedAt: past),
+      InventoryItem(
+          itemName: '등록일없음',
+          floor: '1층',
+          placeLarge: '주방',
+          quantity: 4,
+          createdAt: 0,
+          updatedAt: 0),
+    ]);
+
+    final old11 = _buildXlsx([
+      ['품목', '분류', '수량', '유효기한', '비고', '층', '장소1', '장소2', '장소3', '사진경로', '사진파일명'],
+      ['동일품목', '', '2', '', '', '1층', '주방', '', '', '', ''],
+      ['변경품목', '', '5', '', '', '2층', '창고', '', '', '', ''],
+      ['등록일없음', '', '7', '', '', '1층', '현관', '', '', '', ''],
+      ['신규품목', '', '1', '', '', '1층', '현관', '', '', '', ''],
+    ]);
+
+    final result =
+        await ExcelService.importFromBytes(old11, mode: ImportMode.merge);
+
+    // 등록일자 열이 없으면 가져오는 시점을 등록일자로 본다
+    expect(result.errors, isEmpty);
+    expect(result.added, 1);
+    expect(result.updated, 2);
+    expect(result.skipped, 1);
+    expect(await db.countItems(), 4);
+
+    final byName = {for (final i in await db.searchItems()) i.itemName: i};
+    expect(byName['동일품목']!.createdAt, past); // 동일 데이터 → 기존 유지
+    expect(byName['변경품목']!.quantity, 5);
+    expect(byName['변경품목']!.placeLarge, '창고');
+    expect(byName['등록일없음']!.quantity, 7); // createdAt 0 기존건 → 가져온 값으로 교체
+    expect(byName['신규품목']!.placeLarge, '현관');
+  });
 }
